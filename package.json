@@ -1,0 +1,17 @@
+
+{
+  "name": "whatsapp-github-uploader",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "latest",
+    "@octokit/rest": "latest",
+    "dotenv": "^16.4.7",
+    "extract-zip": "^2.0.1",
+    "pino": "^9.6.0"
+  }
+}
