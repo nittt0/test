@@ -9,47 +9,50 @@ import makeWASocket, {
 import { Octokit } from '@octokit/rest';
 import extract from 'extract-zip';
 import pino from 'pino';
-import dotenv from 'dotenv';
 
 import fs from 'fs';
 import path from 'path';
-import os from 'os';
 
-dotenv.config();
+import config from './config.js';
 
-const WA_NUMBER = process.env.WA_NUMBER;
-const OWNER_NUMBER = process.env.OWNER_NUMBER;
-const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
+const {
+  WA_NUMBER,
+  OWNER_NUMBER,
+  GITHUB_TOKEN,
+  MAX_ZIP_SIZE,
+  MAX_TOTAL_SIZE,
+  MAX_FILES
+} = config;
 
 if (!WA_NUMBER || !OWNER_NUMBER || !GITHUB_TOKEN) {
-  throw new Error('Periksa konfigurasi file .env');
+  throw new Error('Config.js belum diisi dengan benar.');
 }
 
 const octokit = new Octokit({
   auth: GITHUB_TOKEN
 });
 
-const logger = pino({ level: 'silent' });
+const logger = pino({
+  level: 'silent'
+});
 
 const AUTH_DIR = './session';
 const TEMP_DIR = './temp';
 
-const MAX_ZIP_SIZE = 50 * 1024 * 1024;
-const MAX_TOTAL_SIZE = 50 * 1024 * 1024;
 const MAX_FILE_SIZE = 15 * 1024 * 1024;
-const MAX_FILES = 500;
 
 const pendingUploads = new Map();
 
+let isConnecting = false;
+
 fs.mkdirSync(TEMP_DIR, { recursive: true });
 
-function getSender(jid) {
-  if (!jid) return '';
-  return jid.split('@')[0].split(':')[0];
+function senderNumber(jid) {
+  return (jid || '').split('@')[0].split(':')[0];
 }
 
 function isOwner(jid) {
-  return getSender(jid) === OWNER_NUMBER.replace(/\D/g, '');
+  return senderNumber(jid) === OWNER_NUMBER.replace(/\D/g, '');
 }
 
 function safeName(name) {
@@ -78,26 +81,26 @@ async function getFiles(directory, base = directory) {
     if (
       item.name === 'node_modules' ||
       item.name === '.git' ||
+      item.name === '.DS_Store' ||
+      item.name === '__MACOSX' ||
       item.name === '.env' ||
-      item.name.startsWith('.env.') ||
-      item.name === '.DS_Store'
+      item.name.startsWith('.env.')
     ) {
       continue;
     }
 
-    if (item.isSymbolicLink()) continue;
+    if (item.isSymbolicLink()) {
+      continue;
+    }
 
     if (item.isDirectory()) {
-      const nested = await getFiles(fullPath, base);
-      results.push(...nested);
+      results.push(...await getFiles(fullPath, base));
     } else if (item.isFile()) {
-      const relativePath = path.relative(base, fullPath)
-        .split(path.sep)
-        .join('/');
-
       results.push({
         fullPath,
-        relativePath
+        relativePath: path.relative(base, fullPath)
+          .split(path.sep)
+          .join('/')
       });
     }
   }
@@ -105,48 +108,42 @@ async function getFiles(directory, base = directory) {
   return results;
 }
 
-async function createRepository(zipName, visibility) {
-  const repoName =
-    safeName(zipName) +
-    '-' +
-    new Date().toISOString()
-      .replace(/[-:TZ.]/g, '')
-      .slice(0, 14);
+async function createRepository(name, visibility) {
+  const repoName = safeName(name) + '-' + Date.now();
 
-  const { data: repo } =
-    await octokit.repos.createForAuthenticatedUser({
-      name: repoName,
-      private: visibility === 'private',
-      auto_init: true,
-      description: 'Uploaded using WhatsApp GitHub Uploader'
-    });
+  const { data } = await octokit.repos.createForAuthenticatedUser({
+    name: repoName,
+    private: visibility === 'private',
+    auto_init: true,
+    description: 'Uploaded using WhatsApp GitHub Uploader'
+  });
 
-  return repo;
+  return data;
 }
 
 async function uploadToGithub(zipPath, zipName, visibility) {
-  const extractDir = path.join(
+  const extractDir = path.resolve(
     TEMP_DIR,
     'extract-' + Date.now()
   );
 
-  fs.mkdirSync(extractDir, { recursive: true });
+  await fs.promises.mkdir(extractDir, {
+    recursive: true
+  });
 
   try {
-    // Extract ZIP
     await extract(zipPath, {
       dir: extractDir
     });
 
-    // Read extracted files
     const files = await getFiles(extractDir);
 
     if (!files.length) {
-      throw new Error('Tidak ada file yang bisa diupload.');
+      throw new Error('ZIP tidak memiliki file yang bisa diupload.');
     }
 
     if (files.length > MAX_FILES) {
-      throw new Error('Jumlah file melebihi batas 500 file.');
+      throw new Error(`Maksimal ${MAX_FILES} file.`);
     }
 
     let totalSize = 0;
@@ -164,35 +161,31 @@ async function uploadToGithub(zipPath, zipName, visibility) {
     }
 
     if (totalSize > MAX_TOTAL_SIZE) {
-      throw new Error('Total ukuran file melebihi 50 MB.');
+      throw new Error('Total ukuran file melebihi batas.');
     }
 
-    // Create GitHub repository
     const repo = await createRepository(
       zipName,
       visibility
     );
 
     const owner = repo.owner.login;
-    const repository = repo.name;
+    const repoName = repo.name;
     const branch = repo.default_branch;
 
-    // Get current branch
-    const { data: ref } =
-      await octokit.git.getRef({
-        owner,
-        repo: repository,
-        ref: `heads/${branch}`
-      });
+    const { data: ref } = await octokit.git.getRef({
+      owner,
+      repo: repoName,
+      ref: `heads/${branch}`
+    });
 
     const { data: parentCommit } =
       await octokit.git.getCommit({
         owner,
-        repo: repository,
+        repo: repoName,
         commit_sha: ref.object.sha
       });
 
-    // Upload files as Git blobs
     const treeEntries = [];
 
     for (const file of files) {
@@ -200,13 +193,12 @@ async function uploadToGithub(zipPath, zipName, visibility) {
         file.fullPath
       );
 
-      const { data: blob } =
-        await octokit.git.createBlob({
-          owner,
-          repo: repository,
-          content: content.toString('base64'),
-          encoding: 'base64'
-        });
+      const { data: blob } = await octokit.git.createBlob({
+        owner,
+        repo: repoName,
+        content: content.toString('base64'),
+        encoding: 'base64'
+      });
 
       treeEntries.push({
         path: file.relativePath,
@@ -216,36 +208,31 @@ async function uploadToGithub(zipPath, zipName, visibility) {
       });
     }
 
-    // Create Git tree
-    const { data: tree } =
-      await octokit.git.createTree({
-        owner,
-        repo: repository,
-        base_tree: parentCommit.tree.sha,
-        tree: treeEntries
-      });
+    const { data: tree } = await octokit.git.createTree({
+      owner,
+      repo: repoName,
+      base_tree: parentCommit.tree.sha,
+      tree: treeEntries
+    });
 
-    // Create commit
-    const { data: commit } =
-      await octokit.git.createCommit({
-        owner,
-        repo: repository,
-        message: 'Upload project via WhatsApp bot',
-        tree: tree.sha,
-        parents: [ref.object.sha]
-      });
+    const { data: commit } = await octokit.git.createCommit({
+      owner,
+      repo: repoName,
+      message: 'Upload project via WhatsApp',
+      tree: tree.sha,
+      parents: [ref.object.sha]
+    });
 
-    // Update branch
     await octokit.git.updateRef({
       owner,
-      repo: repository,
+      repo: repoName,
       ref: `heads/${branch}`,
       sha: commit.sha
     });
 
     return {
       url: repo.html_url,
-      name: repository,
+      name: repoName,
       files: files.length,
       size: formatSize(totalSize),
       visibility
@@ -260,6 +247,9 @@ async function uploadToGithub(zipPath, zipName, visibility) {
 }
 
 async function startBot() {
+  if (isConnecting) return;
+  isConnecting = true;
+
   const { state, saveCreds } =
     await useMultiFileAuthState(AUTH_DIR);
 
@@ -281,23 +271,28 @@ async function startBot() {
     console.log('WHATSAPP PAIRING CODE');
     console.log(code);
     console.log('================================\n');
-    console.log('Masukkan kode tersebut di WhatsApp.');
   }
 
   sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
     if (connection === 'open') {
-      console.log('WhatsApp connected!');
+      isConnecting = false;
+      console.log('WhatsApp berhasil terhubung.');
     }
 
     if (connection === 'close') {
+      isConnecting = false;
+
       const statusCode =
         lastDisconnect?.error?.output?.statusCode;
 
       if (statusCode !== DisconnectReason.loggedOut) {
-        console.log('Reconnect WhatsApp...');
-        startBot();
+        console.log('Koneksi terputus. Menghubungkan ulang...');
+
+        setTimeout(() => {
+          startBot().catch(console.error);
+        }, 3000);
       } else {
-        console.log('Session logout. Pairing ulang diperlukan.');
+        console.log('Session logout. Hapus folder session lalu pairing ulang.');
       }
     }
   });
@@ -305,19 +300,17 @@ async function startBot() {
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
 
-    for (const m of messages) {
+    for (const message of messages) {
+      const jid = message.key.remoteJid;
+
       try {
-        if (!m.message || m.key.fromMe) continue;
-
-        const jid = m.key.remoteJid;
-
-        if (!jid || !jid.endsWith('@s.whatsapp.net')) {
-          continue;
-        }
-
+        if (!message.message || message.key.fromMe) continue;
+        if (!jid || !jid.endsWith('@s.whatsapp.net')) continue;
         if (!isOwner(jid)) continue;
 
-        const content = normalizeMessageContent(m.message);
+        const content = normalizeMessageContent(
+          message.message
+        );
 
         const textMessage =
           content?.conversation ||
@@ -326,26 +319,42 @@ async function startBot() {
 
         const command = textMessage.trim().toLowerCase();
 
-        // COMMAND MENU
+        // MENU
         if (command === '.menu') {
           await sock.sendMessage(jid, {
             text:
 `*GITHUB UPLOADER*
 
-Kirim file ZIP terlebih dahulu.
+Kirim file ZIP ke bot.
 
-*COMMAND:*
+*COMMAND*
 .up public
 .up private
 
-*PUBLIC*
-Membuat repository publik.
+PUBLIC  : Repository publik
+PRIVATE : Repository privat
 
-*PRIVATE*
-Membuat repository privat.
-
-File ZIP akan diekstrak otomatis dan isinya diupload ke GitHub.`
+ZIP akan diekstrak otomatis.`
           });
+          continue;
+        }
+
+        // CANCEL
+        if (command === '.cancel') {
+          const pending = pendingUploads.get(jid);
+
+          if (pending) {
+            await fs.promises.rm(pending.zipPath, {
+              force: true
+            });
+
+            pendingUploads.delete(jid);
+          }
+
+          await sock.sendMessage(jid, {
+            text: 'Upload dibatalkan.'
+          });
+
           continue;
         }
 
@@ -357,12 +366,22 @@ File ZIP akan diekstrak otomatis dan isinya diupload ke GitHub.`
 
           if (!fileName.toLowerCase().endsWith('.zip')) {
             await sock.sendMessage(jid, {
-              text: 'File harus berformat ZIP.'
+              text: 'Kirim file dengan format ZIP.'
             });
             continue;
           }
 
-          if (document.fileLength > MAX_ZIP_SIZE) {
+          if (pendingUploads.has(jid)) {
+            await sock.sendMessage(jid, {
+              text: 'Masih ada ZIP yang menunggu diproses. Gunakan .cancel terlebih dahulu.'
+            });
+            continue;
+          }
+
+          if (
+            document.fileLength &&
+            document.fileLength > MAX_ZIP_SIZE
+          ) {
             await sock.sendMessage(jid, {
               text: 'Ukuran ZIP maksimal 50 MB.'
             });
@@ -370,22 +389,24 @@ File ZIP akan diekstrak otomatis dan isinya diupload ke GitHub.`
           }
 
           await sock.sendMessage(jid, {
-            text: 'Sedang menerima file ZIP...'
+            text: 'Sedang mengunduh file ZIP...'
           });
 
           const buffer = await downloadMediaMessage(
-            m,
+            message,
             'buffer',
             {},
             { logger }
           );
 
           if (
+            buffer.length > MAX_ZIP_SIZE ||
             buffer.length < 4 ||
-            buffer.subarray(0, 2).toString() !== 'PK'
+            buffer[0] !== 0x50 ||
+            buffer[1] !== 0x4b
           ) {
             await sock.sendMessage(jid, {
-              text: 'File ZIP tidak valid.'
+              text: 'File ZIP tidak valid atau ukurannya terlalu besar.'
             });
             continue;
           }
@@ -396,14 +417,6 @@ File ZIP akan diekstrak otomatis dan isinya diupload ke GitHub.`
           );
 
           await fs.promises.writeFile(zipPath, buffer);
-
-          const previous = pendingUploads.get(jid);
-
-          if (previous?.zipPath) {
-            await fs.promises.rm(previous.zipPath, {
-              force: true
-            });
-          }
 
           pendingUploads.set(jid, {
             zipPath,
@@ -417,17 +430,18 @@ File ZIP akan diekstrak otomatis dan isinya diupload ke GitHub.`
 Nama: ${fileName}
 Ukuran: ${formatSize(buffer.length)}
 
-Sekarang pilih:
+Pilih mode upload:
 
 .up public
-atau
-.up private`
+.up private
+
+Gunakan .cancel untuk membatalkan.`
           });
 
           continue;
         }
 
-        // UPLOAD COMMAND
+        // UPLOAD
         if (
           command === '.up public' ||
           command === '.up private'
@@ -436,7 +450,7 @@ atau
 
           if (!pending) {
             await sock.sendMessage(jid, {
-              text: 'Kirim file ZIP terlebih dahulu.'
+              text: 'Kirim ZIP terlebih dahulu.'
             });
             continue;
           }
@@ -452,9 +466,7 @@ atau
 Mode: ${visibility.toUpperCase()}
 File: ${pending.fileName}
 
-Sedang mengekstrak dan mengupload isi ZIP ke GitHub.
-
-Mohon tunggu...`
+Sedang mengekstrak dan mengupload file...`
           });
 
           try {
@@ -469,14 +481,14 @@ Mohon tunggu...`
 `*UPLOAD BERHASIL*
 
 Repository: ${result.name}
-Visibility: ${result.visibility.toUpperCase()}
+Mode: ${result.visibility.toUpperCase()}
 Jumlah file: ${result.files}
 Ukuran: ${result.size}
 
-Link GitHub:
+Link:
 ${result.url}
 
-Semua file hasil ekstrak sudah diupload.`
+Seluruh file hasil ekstrak sudah diupload.`
             });
 
           } catch (error) {
@@ -488,7 +500,7 @@ Semua file hasil ekstrak sudah diupload.`
 
 ${error.message}
 
-Periksa token GitHub, koneksi, dan isi ZIP.`
+Periksa token GitHub dan isi ZIP.`
             });
 
           } finally {
@@ -505,7 +517,7 @@ Periksa token GitHub, koneksi, dan isi ZIP.`
       } catch (error) {
         console.error('MESSAGE ERROR:', error);
 
-        await sock.sendMessage(m.key.remoteJid, {
+        await sock.sendMessage(jid, {
           text: 'Terjadi kesalahan saat memproses pesan.'
         }).catch(() => {});
       }
@@ -513,4 +525,7 @@ Periksa token GitHub, koneksi, dan isi ZIP.`
   });
 }
 
-startBot().catch(console.error);
+startBot().catch(error => {
+  console.error('BOT ERROR:', error);
+  process.exitCode = 1;
+});
